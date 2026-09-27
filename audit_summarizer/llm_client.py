@@ -24,13 +24,13 @@ import os
 from dotenv import load_dotenv
 import requests
 
-B_AI_API_URL = "https://api.b.ai/v1/chat/completions"
-# B_AI_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+# B_AI_API_URL = "https://api.b.ai/v1/chat/completions"
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
 # Reasonable default. Override via LLMConfig(model=...)
-DEFAULT_MODEL = "mimo-v2.5"
-# DEFAULT_MODEL = "minimax/minimax-m3:free"
+# DEFAULT_MODEL = "mimo-v2.5"
+DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
 
 @dataclass
@@ -43,7 +43,7 @@ class LLMConfig:
                                        # part of this budget on internal reasoning before writing the
                                        # final answer - too low a value can leave zero tokens for output
     stream: bool = True
-    api_key: str | None = None        # falls back to B_AI_API_KEY env var
+    api_key: str | None = None        # falls back to OPENROUTER_API_KEY env var
     timeout_s: int = 450
     base_url: str | None = None
     extra_params: dict | None = None  # provider-specific extras merged into the payload as-is,
@@ -127,10 +127,10 @@ def call_llm(
     # ترتیب اولویت: کلید پاس‌داده‌شده صریح (LLMConfig(api_key=...) یا --api-key CLI) اولویت
     # دارد؛ در غیر این صورت از متغیر محیطی (که ممکن است از یک فایل .env بارگذاری شود)
     # خوانده می‌شود.
-    api_key = config.api_key or os.environ.get("B_AI_API_KEY") or os.environ.get("API_KEY_B_AI")
+    api_key = config.api_key or os.environ.get("API_KEY_OPENROUTER") or os.environ.get("API_KEY_OPENROUTER")
     if not api_key:
         raise LLMClientError(
-            "کلید API یافت نشد. متغیر محیطی B_AI_API_KEY را تنظیم کنید یا "
+            "کلید API یافت نشد. متغیر محیطی OPENROUTER_API_KEY را تنظیم کنید یا "
             "آن را در LLMConfig(api_key=...) پاس دهید."
         )
     if logger:
@@ -158,7 +158,7 @@ def call_llm(
     if config.extra_params:
         payload.update(config.extra_params)
 
-    url = (config.base_url.rstrip("/") + "/chat/completions") if config.base_url else B_AI_API_URL
+    url = (config.base_url.rstrip("/") + "/chat/completions") if config.base_url else OPENROUTER_API_URL
 
     if config.stream:
         return _call_streaming(url, headers, payload, config.timeout_s, logger)
