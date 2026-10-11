@@ -17,10 +17,9 @@
   const WORKSHOP_CONFIG = window.PSA_WORKSHOP || {};
   const API_BASE = WORKSHOP_CONFIG.apiBase || "/api/summary";
 
-  /* کلید نگه‌داری شناسه‌ی آخرین job در مرورگر (به‌ازای هر پروژه جداگانه) -- با
-     این کار جابه‌جایی بین کارگاه‌ها یا بارگذاری دوبارهٔ صفحه، پردازش در حال
-     اجرا/تمام‌شده را از بین نمی‌برد (job ها در حافظه‌ی سرور باقی می‌مانند؛
-     نگاه کنید ``api/jobs/job_manager.py``). */
+  /* کلید نگه‌داری شناسه‌ی آخرین job در مرورگر (به‌ازای هر پروژه جداگانه). این
+     مقدار دیگر «منبع حقیقت» تصمیم صفحه نیست (آن، endpoint ``GET .../state`` است)؛
+     فقط برای ادامه‌ی polling در همین تب کاربرد دارد. */
   const STORAGE_KEY = WORKSHOP_CONFIG.storageKey || "psa.summary.jobId";
 
   const state = {
@@ -260,6 +259,75 @@
     }
   }
 
+  /**
+   * وضعیت اولیه‌ی صفحه از سرور (نه از ``localStorage``) خوانده می‌شود؛ بنابراین
+   * باز کردن پروژه در مرورگر/دستگاه دیگر یا پس از ری‌استارت سرور هم مرحله‌ی درست
+   * (پردازش زنده / داشبورد نتیجه / آپلود) را نشان می‌دهد.
+   */
+  async function bootstrap() {
+    try {
+      const response = await fetch(API_BASE + "/state");
+      if (!response.ok) {
+        throw new Error(await parseErrorDetail(response));
+      }
+      applyState(await response.json());
+    } catch (err) {
+      // اگر ``/state`` در دسترس نبود، رفتار قبلی (بازیابی از localStorage) حفظ می‌شود.
+      var stored = readStoredJobId();
+      if (stored) {
+        state.jobId = stored;
+        restoreJob();
+      } else {
+        showStep(0);
+      }
+    }
+  }
+
+  /** مرحله‌ی صفحه را از پاسخ ``/state`` تعیین می‌کند. */
+  function applyState(info) {
+    if (info.state === "running") {
+      state.jobId = info.job_id;
+      state.runId = info.run_id || null;
+      storeJobId(info.job_id);
+      showStep(1);
+      window.psaSetProgress(info.progress || 0, info.stage || "", info.logs || []);
+      startPolling();
+      return;
+    }
+
+    if (info.state === "done") {
+      state.jobId = null;
+      state.runId = info.run_id || null;
+      clearStoredJobId();
+      if (info.results) {
+        renderResults(info.results);
+        showStep(2);
+      } else {
+        showStep(0);
+        window.psaShowToast(
+          "داده‌ی کامل این نتیجه در سرور موجود نیست؛ لطفاً خلاصه‌سازی تازه‌ای شروع کنید.",
+          "info"
+        );
+      }
+      return;
+    }
+
+    if (info.state === "error") {
+      state.jobId = null;
+      state.runId = null;
+      clearStoredJobId();
+      showStep(0);
+      if (info.error) window.psaShowToast(info.error, "error");
+      return;
+    }
+
+    // idle
+    state.jobId = null;
+    state.runId = null;
+    clearStoredJobId();
+    showStep(0);
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     const form = document.getElementById("psa-summary-form");
     if (!form) return;
@@ -271,13 +339,7 @@
     var restartBtnResults = document.getElementById("psa-restart-btn-results");
     if (restartBtnResults) restartBtnResults.addEventListener("click", resetWorkspace);
 
-    // بازیابی پردازش قبلی (در حال اجرا یا تمام‌شده) در صورت وجود
-    var storedJobId = readStoredJobId();
-    if (storedJobId) {
-      state.jobId = storedJobId;
-      restoreJob();
-    } else {
-      showStep(0);
-    }
+    // مرحله‌ی درست از وضعیت سرور تعیین می‌شود (نه از localStorage).
+    bootstrap();
   });
 })();

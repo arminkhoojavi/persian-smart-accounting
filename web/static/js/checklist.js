@@ -40,10 +40,10 @@
   var WORKSHOP_CONFIG = window.PSA_WORKSHOP || {};
   var API_BASE = WORKSHOP_CONFIG.apiBase || "/api/checklist";
 
-  /* کلید نگه‌داری شناسه‌ی آخرین job در مرورگر -- به‌ازای هر پروژه جداگانه، تا
-     بازگشت به کارگاه در یک پروژه، پردازش پروژهٔ دیگر را بازیابی نکند.
-     خودِ job ها سمت سرور در حافظه می‌مانند (``api/jobs/job_manager.py``)، پس
-     جابه‌جایی بین کارگاه‌ها یا بارگذاری دوبارهٔ صفحه پردازش را از بین نمی‌برد. */
+  /* کلید نگه‌داری شناسه‌ی آخرین job در مرورگر -- به‌ازای هر پروژه جداگانه. این
+     مقدار دیگر «منبع حقیقت» تصمیم صفحه نیست (آن، endpoint ``GET .../state`` است که
+     اجرای در جریان/تمام‌شده را مستقل از مرورگر پیدا می‌کند)؛ فقط برای ادامه‌ی
+     polling در همین تب کاربرد دارد. */
   var STORAGE_KEY = WORKSHOP_CONFIG.storageKey || "psa.checklist.jobId";
 
   var state = {
@@ -475,6 +475,83 @@
     });
   }
 
+  /**
+   * وضعیت اولیه‌ی صفحه را از سرور می‌گیرد -- نه از ``localStorage``.
+   *
+   * ``GET .../state`` منبع واحد حقیقت «آیا اجرایی در جریان/تمام‌شده/ناموفق برای
+   * این کارگاه در این پروژه وجود دارد» است، پس باز کردن پروژه در مرورگر/دستگاه
+   * دیگری یا پس از ری‌استارت سرور هم مرحله‌ی درست را نشان می‌دهد (پردازش زنده،
+   * داشبورد نتیجه، یا مرحله‌ی آپلود).
+   */
+  async function bootstrap() {
+    try {
+      const response = await fetch(API_BASE + "/state");
+      if (!response.ok) {
+        throw new Error(await parseErrorDetail(response));
+      }
+      applyState(await response.json());
+    } catch (err) {
+      // اگر ``/state`` در دسترس نبود (مثلاً نسخه‌ی قدیمی سرور)، رفتار قبلی
+      // (بازیابی از localStorage) حفظ می‌شود.
+      var stored = readStoredJobId();
+      if (stored) {
+        state.jobId = stored;
+        restoreJob();
+      } else {
+        showStep(0);
+      }
+    }
+  }
+
+  /** مرحله‌ی صفحه را از پاسخ ``/state`` تعیین می‌کند. */
+  function applyState(info) {
+    if (info.state === "running") {
+      state.jobId = info.job_id;
+      state.runId = info.run_id || null;
+      storeJobId(info.job_id);
+      showStep(1);
+      window.psaSetProgress(info.progress || 0, info.stage || "", info.logs || []);
+      startPolling();
+      return;
+    }
+
+    if (info.state === "done") {
+      state.jobId = null;
+      state.runId = info.run_id || null;
+      clearStoredJobId();
+      if (info.results) {
+        // داده‌ی کامل نتیجه از سرور می‌آید؛ نیازی به فراخوانی دوباره‌ی
+        // ``jobs/{id}/results`` نیست.
+        renderResults(info.results);
+        showStep(2);
+      } else {
+        // اجرای تمام‌شده‌ای که داده‌ی کاملش ذخیره نشده است (اجرای قدیمی‌تر) --
+        // به آپلود برمی‌گردیم؛ فایل نتیجه در تاریخچه‌ی پروژه همچنان قابل دانلود است.
+        showStep(0);
+        window.psaShowToast(
+          "داده‌ی کامل این نتیجه در سرور موجود نیست؛ لطفاً اجرای تازه‌ای شروع کنید.",
+          "info"
+        );
+      }
+      return;
+    }
+
+    if (info.state === "error") {
+      state.jobId = null;
+      state.runId = null;
+      clearStoredJobId();
+      showStep(0);
+      if (info.error) window.psaShowToast(info.error, "error");
+      return;
+    }
+
+    // idle -- هنوز اجرایی ثبت نشده است.
+    state.jobId = null;
+    state.runId = null;
+    clearStoredJobId();
+    showStep(0);
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     const form = document.getElementById("psa-checklist-form");
     if (!form) return;
@@ -488,14 +565,7 @@
     var restartBtnResults = document.getElementById("psa-restart-btn-results");
     if (restartBtnResults) restartBtnResults.addEventListener("click", resetWorkspace);
 
-    // اگر پردازشی از قبل شروع شده باشد، همان بازیابی می‌شود؛ در غیر این صورت
-    // کارگاه از مرحله‌ی آپلود شروع می‌کند.
-    var storedJobId = readStoredJobId();
-    if (storedJobId) {
-      state.jobId = storedJobId;
-      restoreJob();
-    } else {
-      showStep(0);
-    }
+    // مرحله‌ی درست از وضعیت سرور تعیین می‌شود (نه از localStorage).
+    bootstrap();
   });
 })();

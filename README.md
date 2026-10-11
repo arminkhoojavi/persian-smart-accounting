@@ -115,6 +115,41 @@ workshops poll
 per-question work is polled per message
 (`GET /api/projects/{id}/financial_chatbot/sessions/{sid}/messages/{message_id}`):
 
+The **page-load decision is server-driven, not `localStorage`-driven.** Each of
+the three file-based workshops exposes `GET /api/projects/{id}/<slug>/state`,
+which answers "what is the current state of *this workshop in this project*" for
+any browser/tab — independent of any `job_id` the client may or may not hold:
+
+- `running` — an unfinished job for this `(project_id, workshop)` exists in the
+  shared in-memory `JobManager` (even if it was started from another tab or
+  browser); the response carries that `job_id` so the page resumes normal polling.
+- `done` — the most recent finished run for this `(project_id, workshop)` from the
+  `workshop_runs` table, together with the **full result data** needed to render
+  the results step directly plus the download link and run metadata.
+- `error` — the most recent run failed; the page returns to the upload step with a
+  clear Persian message so the user can start over.
+- `idle` — no active job and no finished run exist; the page shows the upload step.
+
+`running` deliberately takes priority over a previously finished run, so a newly
+started run shows live progress instead of a stale result. This is what makes
+opening a project in a *different* browser/device (empty `localStorage`) or after
+a **server restart** (empty `JobManager`) land on the correct step, exactly like
+the financial chatbot workshop — whose page already reads its history from the
+`chat_sessions`/`chat_messages` tables rather than from `localStorage`. The three
+JS page controllers still keep the stored `job_id` as a small optimization (to
+avoid an extra round-trip while polling in the same tab), but **no UI decision
+depends on it alone** — `state` is always the source of truth.
+
+**Known limitation (restart mid-run).** A job that is *actually running* when the
+server restarts is lost for good: its `JobManager` entry (in process memory) and
+its background thread both disappear. `api/main.py` marks the leftover
+`pending`/`running` history rows as `error` at startup
+(`api/workshops/runs.py::mark_orphaned_runs`), so `state` then returns `error`
+(never a raw 500 or a forever-"running" page) and the user can simply start over
+from the upload page. This is an accepted limitation of the single-process,
+in-memory job registry; moving the registry to a shared store (e.g. Redis) would
+be required to fix it.
+
 ```mermaid
 flowchart TD
     AUTH[Login / setup - signed session cookie] --> DASH[Dashboard: projects]
@@ -130,7 +165,8 @@ flowchart TD
     WS2 --> RUNS
     WS3 --> RUNS
     RUNS --> DB[(SQLite: users, projects, workshop_runs,<br/>workshop_settings, knowledge_bases,<br/>chat_sessions, chat_messages)]
-    RUNS --> FILES[Result files: data/results/project-N/run-M-*.docx]
+    RUNS --> FILES[Result files: data/results/project-N/<br/>run-M-*.docx + run-M-result.json]
+    RUNS --> STATE[GET .../{slug}/state:<br/>idle / running / done / error<br/>for the workshop in this project]
 
     WS1 --> API1[api/workshops/checklist.py + services/checklist_service.py]
     API1 --> P1[pipeline.py: run_full_pipeline]
@@ -176,8 +212,9 @@ one-per-thread by `api/jobs/chat_jobs.py` under
 `(project_id, session_id, assistant_message_id)`. When a `JobManager` job reaches
 its final status, a
 completion callback (registered via `JobManager.watch_lifecycle`) writes the run's
-**result file** and its **history row** — this is why the pipeline modules need no
-changes for history to work.
+**result file**, its **full result JSON** (next to the file, for rendering the
+results dashboard after the job leaves memory) and its **history row** — this is
+why the pipeline modules need no changes for history to work.
 
 **Isolation guarantees.** Job state (`JobManager`) and history rows
 (`workshop_runs`) are both keyed by project *and* workshop: a job or run of one
@@ -228,7 +265,7 @@ persian-smart-accounting/
 │   ├── config.py                 # Settings (pydantic-settings): LLM env vars + API/dashboard settings
 │   ├── templating.py             # Shared Jinja2Templates + globals (icon()) and Persian display filters
 │   ├── cli.py                    # Admin CLI: create-user / list-users
-│   ├── storage.py                # Result-file storage on disk (safe path resolution + per-project cleanup)
+│   ├── storage.py                # Result storage on disk: result file (docx) + full result JSON (safe path resolution + per-project cleanup)
 │   ├── auth/                     # Session-cookie auth: password hashing + FastAPI dependencies
 │   ├── db/                       # SQLite/SQLAlchemy: engine+session (base.py) and ORM models (models.py)
 │   ├── repositories/             # All dashboard queries (users, projects, workshop_runs/settings, knowledge_bases, chat_sessions, chat_messages)
@@ -264,7 +301,8 @@ persian-smart-accounting/
 │   │   └── components/           # Reusable partials: dropzone, stepper, progress bar, toast, run_history, ai_settings
 │   └── static/                   # css/app.css (fonts + small custom styles), js/*.js (page logic), fonts/
 │
-├── data/                         # Local dashboard data (gitignored): psa.db (SQLite) + results/project-N/*.docx
+├── data/                         # Local dashboard data (gitignored): psa.db (SQLite)
+│                                 #   + results/project-N/run-M-*.docx (result file) + run-M-result.json (full result data)
 │                                 #   + vector_stores/{user}/{project}/{kb}/ (Chroma index, manifest.json, chunks.jsonl)
 ├── tests/                        # API-layer tests (FastAPI TestClient), see "Testing"
 ├── conftest.py                   # pytest bootstrap: puts the project root on sys.path (tests/ has no __init__.py)
@@ -340,8 +378,12 @@ want to compare behaviour with the original prototype.
 - Project-scoping contract for a workshop's own endpoints: everything lives under
   `/api/projects/{project_id}/<slug>/...`, and job state is tagged with
   `(project_id, workshop_type, run_id)`. When the job finishes, the completion
-  hook (`api/workshops/runs.py::finalize_run`) stores the result file plus the
-  history row. The workshop's page template must set
+  hook (`api/workshops/runs.py::finalize_run`) stores the result file, the full
+  result JSON (from `ResultArtifact.payload`) and the history row. Every
+  file-based workshop also exposes `GET .../<slug>/state` (implemented once in
+  `api/workshops/runs.py::build_workshop_state`, reused by all three routers) so
+  the page can decide between the processing/results/upload steps from server
+  state instead of `localStorage`. The workshop's page template must set
   `window.PSA_WORKSHOP = {apiBase, projectId, storageKey}` so its JS builds URLs
   from the registry-provided base instead of hardcoding them (see
   `web/static/js/checklist.js`).
@@ -445,7 +487,7 @@ All secrets are read from environment variables (via `python-dotenv`, so a
 | `PSA_SECRET_KEY` | `api/main.py` (session cookie) | Secret used to sign the login session cookie. **Set this in any real deployment** — otherwise a fixed development default is used (the app logs a warning at startup). |
 | `PSA_AI_SETTINGS_ENCRYPTION_KEY` | `api/services/ai_settings.py` | Fernet key used to encrypt the per-project/per-workshop API keys stored in the dashboard database. If unset, a stable key is derived from `PSA_SECRET_KEY` (`cryptography` must be installed either way). Changing it makes already-stored keys unreadable — they are then treated as "not set" and the system default applies, so users must re-enter them. |
 | `PSA_DB_URL` | `api/db/base.py` | SQLAlchemy URL of the dashboard database. Default: `sqlite:///data/psa.db` |
-| `PSA_RESULTS_DIR` | `api/storage.py` | Where each run's **result** file is kept (`project-N/run-M-*.docx`). Default: `data/results` |
+| `PSA_RESULTS_DIR` | `api/storage.py` | Where each run's **result** is kept: the result file (`project-N/run-M-*.docx`) plus the full result data (`project-N/run-M-result.json`) used to rebuild the results dashboard. Default: `data/results` |
 | `PSA_SESSION_MAX_AGE` | `api/main.py` | Session cookie lifetime in seconds. Default: 1209600 (14 days) |
 | `PSA_MAX_UPLOAD_MB`, `PSA_JOB_TTL_SECONDS`, `PSA_LOG_LEVEL` | `api/` layer | Upload size limit, in-memory job TTL after completion, and log level |
 | `PSA_VECTOR_STORE_ROOT` | `api/services/kb_storage.py` | Root directory of every knowledge base's on-disk Chroma files (`{root}/{user_id}/{project_id}/{kb_id}/`, see [Knowledge-base infrastructure](#knowledge-base-infrastructure-rag_chat_module)). Default: `data/vector_stores` |
@@ -701,6 +743,57 @@ The API adapter for this workshop is `api/services/budget_service.py`
 processing package `budget_analysis/` has no knowledge of HTTP, the database, or
 the encryption layer. Note that a **PDF printed from Excel** is the only
 supported PDF path (the gate is semantic form detection, not an OCR step).
+
+### Workshop page state and result recovery (all three file-based workshops)
+
+The checklist, audit-summary and budget-analysis pages share one page-load
+contract, so that a project looks the same no matter which browser/device opens
+it or whether the server was restarted in between:
+
+```
+Browser opens /projects/{id}/{slug}
+  ↓
+GET /api/projects/{id}/{slug}/state   (api/workshops/runs.py::build_workshop_state)
+  ↓
+ ┌───────────────────────────────────────────────────────────────────────────┐
+ │ running  an unfinished job for (project_id, slug) is in JobManager        │
+ │          (shared across tabs/requests) -> go to the processing step and   │
+ │          poll .../jobs/{job_id} exactly as before                          │
+ │ done     most recent workshop_runs row is "done" -> read its stored        │
+ │          run-M-result.json from PSA_RESULTS_DIR and render the results     │
+ │          dashboard directly (no extra .../jobs/{id}/results call), plus    │
+ │          the download link and run metadata; a "start a new run" button    │
+ │          sends the user back to the upload step                            │
+ │ error    most recent run failed -> upload step + a clear Persian message   │
+ │ idle     nothing recorded yet -> upload step (unchanged behaviour)         │
+ └───────────────────────────────────────────────────────────────────────────┘
+```
+
+Two sources feed this decision, and neither is the client's `localStorage`:
+
+1. **`JobManager` (in process memory)**, queried by `(project_id, workshop)` via
+   `JobManager.find_active` — this is what makes an in-progress run visible to a
+   second tab/browser that never saw the original `job_id`. `purge_expired` only
+   ever evicts `done`/`error` jobs, so an actively running job is never dropped
+   mid-run.
+2. **`workshop_runs` (the database)** for the `done`/`error`/`idle` cases, via
+   `runs_repo.latest_for_workshop` — this survives a server restart.
+
+`finalize_run` now persists the **full result data** (the same structure the live
+`.../jobs/{job_id}/results` endpoint returns, carried on
+`ResultArtifact.payload`) as `run-<run_id>-result.json` next to the `.docx` in
+`PSA_RESULTS_DIR` — the path is derived deterministically from
+`(project_id, run_id)`, so no schema change to `workshop_runs` was needed. Before
+this change that data existed only in the in-memory job dict, which is exactly
+why the results dashboard was unreachable once the job left memory or
+`localStorage` was empty.
+
+**Server restart mid-run:** if the whole process dies while a job is actually
+running, that job (its dict and its background thread) is gone. On the next
+startup `mark_orphaned_runs` flips the leftover `pending`/`running` rows to
+`error`, so `state` returns `error` (clear and recoverable) instead of an
+indefinite "running" page. This is a documented limitation of the single-process,
+in-memory registry.
 
 ### Financial chatbot workshop
 
@@ -1146,6 +1239,17 @@ under the hood). They cover:
   independently in one project, two runs of the same workshop staying apart, jobs
   of different projects isolated, and a job/run of one workshop *not* being
   readable through another workshop's endpoints;
+- **workshop state / result recovery** (`tests/test_workshop_state.py`): `GET
+  .../<slug>/state` returns `idle` when no run exists; `running` (with the same
+  `job_id`) when a job is active — queried *without* sending any `job_id`, i.e.
+  from a second `TestClient` with no shared `localStorage`; `done` with the full
+  result payload after a run finishes **and the `JobManager` is completely
+  cleared** (simulating a server restart), for all three file-based workshops;
+  `error` when a run was interrupted by a restart; that a newly started run takes
+  priority over an older finished one; the same project/workshop isolation as the
+  other endpoints (another user's project → 404, one workshop's run invisible
+  through another workshop's `state`); and a two-client end-to-end view of the
+  same job through `state`;
 - **formatting**: Jalali date conversion and Persian digit/number rendering;
 - **knowledge-base infrastructure**: `knowledge_bases` repository (creation always
   gets a fresh UUID row, per-user/per-project isolation, atomic
@@ -1310,8 +1414,12 @@ no edits.
    `summary_chips_fa(summary)`.
 3. **Create `api/workshops/<slug>.py`**, mirroring `budget_analysis.py`:
    - `router = APIRouter(prefix=f"/api/projects/{{project_id}}/{SLUG}")` with
-     `POST /jobs`, `GET /jobs/{job_id}`, `GET /jobs/{job_id}/results` and
-     `GET /runs/{run_id}/download`. Every handler must use
+     `POST /jobs`, `GET /state`, `GET /jobs/{job_id}`,
+     `GET /jobs/{job_id}/results` and `GET /runs/{run_id}/download`. `GET /state`
+     is a one-liner over the shared
+     `api/workshops/runs.py::build_workshop_state` (returned as
+     `api/schemas/common.py::WorkshopStateResponse`) — it is what makes the page
+     step server-driven instead of `localStorage`-driven. Every handler must use
      `require_api_project` and pass both `project_id` **and**
      `workshop_slug=SLUG` to `api/utils/jobs.py::get_job_or_404` /
      `read_run_download` — that is what keeps one workshop's jobs unreadable
@@ -1332,16 +1440,20 @@ no edits.
    include the project id, e.g. `psa.<slug>.jobId.p{{ project.id }}`) so the page
    script builds URLs from the registry-supplied base instead of hardcoding them.
 5. **Add a page script** `web/static/js/<name>.js`, copying the
-   `budget_analysis.js` skeleton: `attach`/`submit` → poll `job status` every
-   1.5s → on `done` fetch `/results` and render, on `error` show the server's
-   Persian message with `window.psaShowToast`, and restore a stored job id on
-   load (so navigating away and back keeps showing live progress).
+   `budget_analysis.js` skeleton: on load call `GET .../state` and branch on it
+   (`running` → processing step + poll `job status` every 1.5s; `done` → render
+   `state.results` directly and use `state.run_id` for the download link; `error`
+   → upload step + the server's Persian message via `window.psaShowToast`;
+   `idle` → upload step). After a successful `POST /jobs`, poll exactly as
+   before. The stored job id from `localStorage` is only a same-tab polling
+   optimization — never the decision itself.
 6. **Register the module**: add `from api.workshops import <module>` to
    `api/workshops/__init__.py` (import order = display order on the project
    page/navigation).
 7. **Add tests** in `tests/`: launching + polling a job, the result download,
-   the history row, the per-project/per-workshop isolation cases, and at least
-   one Persian validation error. Use the "gated starter" pattern from
+   the history row, the per-project/per-workshop isolation cases, `GET /state`
+   for all four states (see `tests/test_workshop_state.py`), and at least one
+   Persian validation error. Use the "gated starter" pattern from
    `tests/test_concurrent_jobs.py` so no real background thread/LLM is needed.
 8. **Update this README**: add the workshop to the Overview list, the
    [Pipeline](#pipeline) section and the [Testing](#testing) coverage list.

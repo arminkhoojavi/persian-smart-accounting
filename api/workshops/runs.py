@@ -93,6 +93,19 @@ def finalize_run(run_id: int, job: dict[str, Any]) -> None:
                     except OSError as exc:
                         logger.exception("saving result file of run %s failed", run_id)
                         result_summary["file_error"] = f"ذخیره‌ی فایل نتیجه ناموفق بود: {exc}"
+                # داده‌ی کامل نتیجه (همان ساختار endpoint زنده‌ی ``.../results``)
+                # هم ماندگار می‌شود تا پس از ری‌استارت سرور یا در مرورگر دیگری،
+                # داشبورد نتایج کامل بازسازی شود. این بخش عمداً این‌جاست (نه در
+                # پایپلاین‌ها) تا ``pipeline.py``/``audit_pipeline.py`` و پکیج
+                # ``budget_analysis`` دست‌نخورده بمانند.
+                if artifact.payload:
+                    try:
+                        result_storage.save_result_payload(project_id, run_id, artifact.payload)
+                    except (OSError, TypeError, ValueError) as exc:
+                        logger.exception("saving result payload of run %s failed", run_id)
+                        result_summary["payload_error"] = (
+                            f"ذخیره‌ی داده‌ی کامل نتیجه ناموفق بود: {exc}"
+                        )
 
         runs_repo.finish(
             session,
@@ -215,11 +228,171 @@ def read_run_download(
     workshop = get_workshop(run.workshop_type)
     job = manager.get_by_run(run_id)
     if workshop is not None and job is not None and job.get("status") == "done":
-        artifact = workshop.collect_result(job)
-        if artifact.content and artifact.filename:
-            return artifact.content, artifact.filename
+        try:
+            artifact = workshop.collect_result(job)
+        except Exception:  # noqa: BLE001 -- آماده‌سازی نتیجه نباید دانلود را بشکند
+            logger.exception("collecting live result of run %s failed", run_id)
+        else:
+            if artifact.content and artifact.filename:
+                return artifact.content, artifact.filename
 
     raise DownloadUnavailable("فایل نتیجه‌ی این اجرا در دسترس نیست.")
+
+
+# ---------------------------------------------------------------------------
+# «وضعیت فعلی کارگاه» -- منبع واحد حقیقت برای بازسازی مرحله‌ی درست صفحه
+# ---------------------------------------------------------------------------
+STATE_IDLE = "idle"
+STATE_RUNNING = "running"
+STATE_DONE = "done"
+STATE_ERROR = "error"
+
+
+def _isoformat(value: Any) -> Optional[str]:
+    return value.isoformat() if value else None
+
+
+def _running_state(job: dict[str, Any], workshop: Optional[WorkshopDefinition]) -> dict[str, Any]:
+    return {
+        "state": STATE_RUNNING,
+        "job_id": job.get("_job_id"),
+        "run_id": job.get("_run_id"),
+        "status": job.get("status"),
+        "stage": job.get("stage") or "",
+        "progress": workshop.estimate_progress(job) if workshop else 0,
+        "logs": list(job.get("logs") or [])[-20:],
+        "error": None,
+    }
+
+
+def _results_from_live_job(
+    job: dict[str, Any], workshop: Optional[WorkshopDefinition]
+) -> Optional[dict[str, Any]]:
+    """داده‌ی نتیجه را از دیکشنری job در حافظه می‌سازد (پنجره‌ی رقابتِ ثبت تاریخچه)."""
+    if workshop is None:
+        return None
+    try:
+        return workshop.collect_result(job).payload or None
+    except Exception:  # noqa: BLE001 -- نمایش نباید به‌خاطر یک بازسازی شکست بخورد
+        logger.exception("building result payload from live job failed")
+        return None
+
+
+def _done_state(
+    workshop: Optional[WorkshopDefinition],
+    run: WorkshopRun,
+    project_id: int,
+    *,
+    manager,
+) -> dict[str, Any]:
+    """حالت ``done`` از ردیف تاریخچه -- با خواندن JSON نتیجه از دیسک."""
+    payload = result_storage.read_result_payload(
+        result_storage.result_payload_relative_path(project_id, run.id)
+    )
+    if payload is None:
+        # ردیف می‌گوید اجرا تمام شده اما فایل JSON نتیجه خوانده نشد (اجرای قدیمی‌تر
+        # از این تغییر، یا حذف دستی فایل). اگر job همان اجرا هنوز در حافظه باشد،
+        # از همان‌جا بازسازی می‌کنیم.
+        job = manager.get_by_run(run.id)
+        if job is not None and job.get("status") == "done":
+            payload = _results_from_live_job(job, workshop)
+
+    download_ready = bool(run.result_file_path)
+    return {
+        "state": STATE_DONE,
+        "run_id": run.id,
+        "created_at": _isoformat(run.created_at),
+        "finished_at": _isoformat(run.finished_at),
+        "download_ready": download_ready,
+        "download_url": (
+            workshop.run_download_url(project_id, run.id)
+            if workshop is not None and download_ready
+            else None
+        ),
+        "results": payload,
+        "error": None,
+    }
+
+
+def build_workshop_state(
+    session: Session,
+    project_id: int,
+    workshop_slug: str,
+    *,
+    manager=default_job_manager,
+) -> dict[str, Any]:
+    """«وضعیت فعلی این کارگاه در این پروژه» -- مستقل از هر ``job_id`` ورودی.
+
+    خروجی یکی از چهار حالت است:
+
+    * ``running`` -- یک job ناتمام برای ``(project_id, workshop_slug)`` در
+      ``JobManager`` هست (حتی اگر از یک مرورگر/تب دیگر شروع شده باشد)؛ ``job_id``
+      همان job برگردانده می‌شود تا کلاینت پیگیری معمول را ادامه دهد.
+    * ``done`` -- جدیدترین ردیف ``workshop_runs`` این کارگاه با وضعیت ``done``،
+      به‌همراه داده‌ی کامل ``results`` (همان ساختار endpoint زنده‌ی نتایج) و
+      لینک دانلود.
+    * ``error`` -- جدیدترین اجرای این کارگاه ناموفق بوده است؛ پیام خطا برمی‌گردد
+      تا کاربر بتواند از ابتدا شروع کند (پیام واضح، نه رفتار مبهم).
+    * ``idle`` -- نه job فعالی هست و نه اجرای تمام‌شده‌ای برای این کارگاه ثبت
+      شده است (یا ردیف ناتمامی مانده که job زنده‌اش از حافظه رفته -- مثلاً
+      ری‌استارت سرور در میانه‌ی اجرا).
+
+    کلید هر دو جست‌وجو ``(project_id, workshop_slug)`` است، بنابراین هم اجرای
+    هم‌زمان در چند مرورگر پیدا می‌شود و هم اجراهای کارگاه‌های دیگر دیده نمی‌شوند.
+    """
+    workshop = get_workshop(workshop_slug)
+
+    # ۱) اجرای در جریان. اگر هم اجرای تمام‌شده وجود داشته باشد و هم job تازه‌ای
+    #    شروع شده باشد، همین حالت اولویت دارد تا کاربر پیشرفت زنده را ببیند.
+    active = manager.find_active(project_id, workshop_slug)
+    if active is not None:
+        return _running_state(active, workshop)
+
+    latest = runs_repo.latest_for_workshop(session, project_id, workshop_slug)
+
+    # ۲) جدیدترین اجرای تمام‌شده از پایگاه‌داده (پس از ری‌استارت سرور هم می‌ماند).
+    if latest is not None and latest.status == "done":
+        return _done_state(workshop, latest, project_id, manager=manager)
+
+    # ۳) job ای که در حافظه تمام شده اما ردیف تاریخچه‌اش هنوز نهایی نشده است
+    #    (پنجره‌ی کوچک بین ``status="done"`` و ثبت تاریخچه).
+    live = manager.find_latest(project_id, workshop_slug)
+    if live is not None:
+        if live.get("status") == "done":
+            run_id = live.get("_run_id")
+            download_ready = bool(workshop and workshop.has_download(live))
+            return {
+                "state": STATE_DONE,
+                "run_id": run_id,
+                "created_at": None,
+                "finished_at": None,
+                "download_ready": download_ready,
+                "download_url": (
+                    workshop.run_download_url(project_id, run_id)
+                    if workshop is not None and run_id is not None and download_ready
+                    else None
+                ),
+                "results": _results_from_live_job(live, workshop),
+                "error": None,
+            }
+        if live.get("status") == "error":
+            return {
+                "state": STATE_ERROR,
+                "run_id": live.get("_run_id"),
+                "error": live.get("error"),
+            }
+
+    # ۴) آخرین اجرای ناموفق ثبت‌شده (ری‌استارت سرور در میانه‌ی اجرا هم این‌جا
+    #    می‌افتد، چون ``mark_orphaned_runs`` ردیف ناتمام را error علامت می‌زند).
+    if latest is not None and latest.status == "error":
+        return {
+            "state": STATE_ERROR,
+            "run_id": latest.id,
+            "error": (latest.result_summary or {}).get("error"),
+        }
+
+    # ۵) هیچ سابقه‌ای نیست (یا ردیف ناتمامی است که job زنده‌اش گم شده).
+    return {"state": STATE_IDLE}
 
 
 # ---------------------------------------------------------------------------

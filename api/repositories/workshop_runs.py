@@ -57,6 +57,27 @@ def list_unfinished(session: Session, project_id: int) -> list[WorkshopRun]:
     return list(session.scalars(stmt))
 
 
+def latest_for_workshop(
+    session: Session, project_id: int, workshop_type: str
+) -> Optional[WorkshopRun]:
+    """جدیدترین ردیف اجرای یک کارگاه مشخص در یک پروژه (هر وضعیتی) -- یا ``None``.
+
+    نقطه‌ی ورود «وضعیت فعلی این کارگاه در این پروژه» است: کلید پرس‌وجو هم
+    ``project_id`` و هم ``workshop_type`` است، بنابراین اجراهای کارگاه‌های دیگر
+    (یا پروژه‌های دیگر) هرگز به‌عنوان «آخرین اجرا» دیده نمی‌شوند.
+    """
+    stmt = (
+        select(WorkshopRun)
+        .where(
+            WorkshopRun.project_id == project_id,
+            WorkshopRun.workshop_type == workshop_type,
+        )
+        .order_by(WorkshopRun.created_at.desc(), WorkshopRun.id.desc())
+        .limit(1)
+    )
+    return session.scalar(stmt)
+
+
 def finish(
     session: Session,
     run_id: int,

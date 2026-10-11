@@ -375,10 +375,13 @@ def summary_chips_fa(summary: dict[str, Any]) -> list[str]:
 def collect_result(job: dict[str, Any]) -> ResultArtifact:
     """خروجی نهایی اجرای چک‌لیست را برای ذخیره در تاریخچه آماده می‌کند.
 
-    فقط *نتیجه* ذخیره می‌شود: فایل Word گزارش کمیسیون + متادیتای شمارشی نتیجه.
-    هیچ محتوایی از فایل‌های ورودی (بودجه/صورت‌های مالی/ترازنامه) -- نه محتوا و نه
-    مسیر -- این‌جا نگه داشته نمی‌شود؛ فایل‌های ورودی همان‌طور که قبلاً هم بود، پس از
-    پایان پردازش توسط ``pipeline.cleanup_workdir`` حذف می‌شوند.
+    فقط *نتیجه* ذخیره می‌شود: فایل Word گزارش کمیسیون + متادیتای شمارشی نتیجه،
+    به‌همراه ``payload`` (داده‌ی کامل فهرست پرسش‌ها و خلاصه) که ``finalize_run``
+    آن را به‌صورت JSON کنار فایل نتیجه ذخیره می‌کند تا داشبورد نتایج بدون
+    وابستگی به ``localStorage`` یا حافظه‌ی job بازسازی شود. هیچ محتوایی از
+    فایل‌های ورودی (بودجه/صورت‌های مالی/ترازنامه) -- نه محتوا و نه مسیر -- این‌جا
+    نگه داشته نمی‌شود؛ فایل‌های ورودی همان‌طور که قبلاً هم بود، پس از پایان
+    پردازش توسط ``pipeline.cleanup_workdir`` حذف می‌شوند.
     """
     result = job.get("result") or {}
     summary = dict(result.get("summary") or {})
@@ -403,4 +406,9 @@ def collect_result(job: dict[str, Any]) -> ResultArtifact:
         # بدون فایل نتیجه، شبیه یک اجرای ناقصِ مبهم به نظر می‌رسد.
         summary["report_error"] = committee_report["error"]
 
-    return ResultArtifact(summary=summary, filename=filename, content=content)
+    return ResultArtifact(
+        summary=summary,
+        filename=filename,
+        content=content,
+        payload=build_results_response(job.get("_job_id") or "", job).model_dump(mode="json"),
+    )

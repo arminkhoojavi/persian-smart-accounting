@@ -26,12 +26,20 @@ class ResultArtifact:
 
     ``summary`` فقط متادیتای کوچک نتیجه است (درصد تطابق، تعداد موارد، نام فایل
     مبدأ و...) -- نه محتوای فایل ورودی و نه مسیر آن.
+
+    ``payload`` داده‌ی کاملِ قابل‌نمایش نتیجه است -- دقیقاً همان ساختاری که
+    endpoint زنده‌ی ``.../jobs/{job_id}/results`` برمی‌گرداند. این داده در
+    ``runs.py::finalize_run`` کنار فایل نتیجه (مثلاً docx) به‌صورت JSON ذخیره
+    می‌شود تا داشبورد نتایج پس از خروج job از حافظه‌ی سرور یا در مرورگر دیگری هم
+    کامل بازسازی شود. برای کارگاه‌هایی که نتیجه‌ی فایلی/نمایشی ندارند (چت‌بات)
+    این مقدار خالی می‌ماند.
     """
 
     summary: dict[str, Any]
     filename: Optional[str] = None
     content: Optional[bytes] = None
     mime_type: str = DOCX_MIME
+    payload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

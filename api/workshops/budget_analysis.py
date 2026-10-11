@@ -27,6 +27,7 @@ from api.db.base import get_session
 from api.db.models import Project, User
 from api.repositories import workshop_runs as runs_repo
 from api.schemas.budget import JobResultsResponse, JobStatusResponse, StartJobResponse
+from api.schemas.common import WorkshopStateResponse
 # نکته: مانند ``api/workshops/checklist.py`` و ``api/workshops/audit_summary.py``، سرویس
 # این کارگاه به‌صورت ماژول ایمپورت می‌شود و اعضایش در زمان فراخوانی خوانده می‌شوند.
 # (این سه ماژول و سرویس‌هایشان یک چرخه‌ی ایمپورت شناخته‌شده و از قبل موجود دارند؛
@@ -143,6 +144,19 @@ def _discard_failed_run(session: Session, run_id: int) -> None:
         status="error",
         result_summary={"error": "اجرا پیش از شروع پردازش متوقف شد."},
     )
+
+
+@router.get("/state", response_model=WorkshopStateResponse)
+async def get_budget_state(
+    project: Project = Depends(require_api_project),
+    session: Session = Depends(get_session),
+) -> WorkshopStateResponse:
+    """وضعیت فعلی کارگاه تحلیل بودجه در این پروژه (مستقل از هر ``job_id`` ورودی).
+
+    با این endpoint، یک مرورگر/تب تازه یا سرور ری‌استارت‌شده همان مرحله‌ی درست را
+    نشان می‌دهد -- نگاه کنید ``api/workshops/runs.py::build_workshop_state``.
+    """
+    return WorkshopStateResponse(**runs.build_workshop_state(session, project.id, SLUG))
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)

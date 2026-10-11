@@ -111,6 +111,48 @@ class JobManager:
         with self._lock:
             return [job for job in self._jobs.values() if job.get("_project_id") == project_id]
 
+    def find_latest(self, project_id: int, kind: str) -> Optional[dict[str, Any]]:
+        """جدیدترین job یک ``(project_id, kind)`` در حافظه -- با هر وضعیتی.
+
+        کلید این پرس‌وجو خودِ «کارگاه در پروژه» است، نه ``job_id`` ای که کلاینت
+        فرستاده؛ به همین دلیل مرورگر/تب دیگری که هیچ ``job_id`` ای ندارد هم
+        می‌تواند اجرای در جریان همان کارگاه را پیدا کند. اگر چند اجرای هم‌زمان از
+        یک کارگاه وجود داشته باشد، جدیدترین (بر اساس ``_created_at``) برگردانده
+        می‌شود.
+        """
+        with self._lock:
+            candidates = [
+                job
+                for job in self._jobs.values()
+                if job.get("_project_id") == project_id and job.get("_kind") == kind
+            ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda job: job.get("_created_at") or 0.0)
+
+    def find_active(self, project_id: int, kind: str) -> Optional[dict[str, Any]]:
+        """جدیدترین job ناتمام (``pending``/``running``) یک ``(project_id, kind)``.
+
+        فقط وضعیت‌های ``pending``/``running`` فعال محسوب می‌شوند (``error`` یک
+        اجرای تمام‌شده است و جلوی هیچ‌چیز را نمی‌گیرد)، دقیقاً مثل
+        ``has_active_job_for_project``. عمداً بر اساس وضعیت فیلتر می‌کند و نه بر
+        اساس «جدیدترین job»: اگر یک اجرای قدیمی‌تر هنوز در حال اجرا باشد و اجرای
+        جدیدتر تمام شده باشد، همان اجرای در جریان باید برگردد.
+        ``purge_expired`` هم هرگز یک job فعال را حذف نمی‌کند، بنابراین یک اجرای
+        در حال پردازش وسط کار از حافظه نمی‌رود.
+        """
+        with self._lock:
+            candidates = [
+                job
+                for job in self._jobs.values()
+                if job.get("_project_id") == project_id
+                and job.get("_kind") == kind
+                and job.get("status") in ACTIVE_JOB_STATUSES
+            ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda job: job.get("_created_at") or 0.0)
+
     def has_active_job_for_project(self, project_id: int) -> bool:
         """آیا این پروژه همین حالا یک job ناتمام (``pending``/``running``) دارد؟
 

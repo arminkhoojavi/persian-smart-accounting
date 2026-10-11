@@ -506,8 +506,12 @@ def collect_result(job: dict[str, Any]) -> ResultArtifact:
     """خروجی نهایی اجرا را برای ذخیره در تاریخچه آماده می‌کند.
 
     فقط *نتیجه* ذخیره می‌شود: فایل Word گزارش + متادیتای شمارشی و خلاصه‌ی
-    مدیریتی. فایل‌های ورودی و JSONهای میانی مرحله‌ی ۱/۲ پس از پایان پردازش
-    همراه پوشه‌ی کار موقت حذف می‌شوند و هیچ‌کدام در تاریخچه نمی‌آیند.
+    مدیریتی، به‌همراه ``payload`` (همان ساختار کامل داشبورد نتایج: ماتریس انحرافات،
+    یافته‌ها، ریسک‌ها، موارد نیازمند تصمیم/شفاف‌سازی و...) که ``finalize_run`` آن
+    را به‌صورت JSON کنار فایل نتیجه ذخیره می‌کند تا صفحه‌ی کارگاه پس از ری‌استارت
+    سرور یا در مرورگر دیگر بتواند داشبورد کامل را بازسازی کند. فایل‌های ورودی و
+    JSONهای میانی مرحله‌ی ۱/۲ پس از پایان پردازش همراه پوشه‌ی کار موقت حذف می‌شوند
+    و هیچ‌کدام در تاریخچه نمی‌آیند.
     """
     result = job.get("result") or {}
     report = _report(job)
@@ -545,4 +549,9 @@ def collect_result(job: dict[str, Any]) -> ResultArtifact:
     elif result.get("error"):
         summary["report_error"] = result["error"]
 
-    return ResultArtifact(summary=summary, filename=filename, content=content)
+    return ResultArtifact(
+        summary=summary,
+        filename=filename,
+        content=content,
+        payload=build_results_response(job.get("_job_id") or "", job).model_dump(mode="json"),
+    )

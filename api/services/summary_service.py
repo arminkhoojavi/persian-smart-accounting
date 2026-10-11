@@ -345,9 +345,11 @@ def collect_result(job: dict[str, Any]) -> ResultArtifact:
 
     در این کارگاه خودِ «خلاصه» نتیجه‌ی اصلی است (نه فقط فایل Word آن)، بنابراین
     متن خلاصه هم در ``result_summary`` ذخیره می‌شود تا کاربر بعداً بدون اجرای دوباره
-    بتواند آن را بخواند. هیچ محتوایی از فایل ورودی (گزارش حسابرسی) -- نه متن
-    استخراج‌شده و نه مسیر فایل -- ذخیره نمی‌شود؛ تنها نام فایل مبدأ به‌عنوان
-    متادیتای اجرا باقی می‌ماند.
+    بتواند آن را بخواند. ``payload`` هم همان ساختار کاملِ endpoint زنده‌ی نتایج
+    (شامل ``summary_html`` پیش‌رندرشده) را نگه می‌دارد تا ``finalize_run`` آن را
+    ذخیره کند و داشبورد نتایج پس از ری‌استارت سرور یا در مرورگر دیگر کامل بازسازی
+    شود. هیچ محتوایی از فایل ورودی (گزارش حسابرسی) -- نه متن استخراج‌شده و نه مسیر
+    فایل -- ذخیره نمی‌شود؛ تنها نام فایل مبدأ به‌عنوان متادیتای اجرا باقی می‌ماند.
     """
     result = job.get("result") or {}
     summary_markdown = result.get("summary_markdown", "")
@@ -367,4 +369,9 @@ def collect_result(job: dict[str, Any]) -> ResultArtifact:
     if content:
         summary["result_filename"] = filename
 
-    return ResultArtifact(summary=summary, filename=filename, content=content)
+    return ResultArtifact(
+        summary=summary,
+        filename=filename,
+        content=content,
+        payload=build_results_response(job.get("_job_id") or "", job).model_dump(mode="json"),
+    )
